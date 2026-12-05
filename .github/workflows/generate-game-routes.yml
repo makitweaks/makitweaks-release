@@ -1,0 +1,84 @@
+name: Generate Game Routes
+
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Force regenerate even if no new data"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+  SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+  GENERATE_ROUTES_TOKEN: ${{ secrets.GENERATE_ROUTES_TOKEN }}
+  ROUTES_BUCKET: routes
+
+jobs:
+  generate-routes:
+    name: Generate & Publish Game Routes
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Generate routes via Supabase Edge Function
+        id: generate
+        run: |
+          FORCE="${{ github.event.inputs.force || 'false' }}"
+          RESPONSE=$(curl -s -X POST "${SUPABASE_URL}/functions/v1/generate-routes" \
+            -H "Authorization: Bearer ${GENERATE_ROUTES_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "{\"force\": ${FORCE}}")
+          echo "Response: $RESPONSE"
+
+          if [ "$(echo "$RESPONSE" | jq -r '.success')" != "true" ]; then
+            echo "Failed to generate routes"
+            exit 1
+          fi
+
+          echo "version=$(echo "$RESPONSE" | jq -r '.version')" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(echo "$RESPONSE" | jq -r '.sha256')" >> "$GITHUB_OUTPUT"
+          echo "total_games=$(echo "$RESPONSE" | jq -r '.total_games')" >> "$GITHUB_OUTPUT"
+          echo "total_prefixes=$(echo "$RESPONSE" | jq -r '.total_prefixes')" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch generated routes JSON
+        run: |
+          curl -sf "${SUPABASE_URL}/rest/v1/latest_game_routes?select=routes_json" \
+            -H "apikey: ${SUPABASE_SERVICE_ROLE_KEY}" \
+            -H "Authorization: Bearer ${SUPABASE_SERVICE_ROLE_KEY}" \
+            -H "Accept: application/json" | jq '.[0].routes_json' > game_routes.json
+          test "$(jq -r type game_routes.json)" != "null"
+          echo "Fetched $(wc -c < game_routes.json) bytes"
+
+      - name: Upload to Supabase Storage
+        run: |
+          curl -sf -X POST "${SUPABASE_URL}/storage/v1/object/${ROUTES_BUCKET}/game_routes.json" \
+            -H "apikey: ${SUPABASE_SERVICE_ROLE_KEY}" \
+            -H "Authorization: Bearer ${SUPABASE_SERVICE_ROLE_KEY}" \
+            -H "Content-Type: application/json" \
+            -H "x-upsert: true" \
+            -H "cache-control: max-age=3600" \
+            --data-binary @game_routes.json
+          echo "Uploaded"
+
+      - name: Verify upload
+        run: |
+          sleep 3
+          curl -sf "${SUPABASE_URL}/storage/v1/object/public/${ROUTES_BUCKET}/game_routes.json" | jq -e . > /dev/null
+          echo "Verified public delivery"
+
+      - name: Summary
+        run: |
+          {
+            echo "## Game Routes Generated"
+            echo "- Version: ${{ steps.generate.outputs.version }}"
+            echo "- SHA256: \`${{ steps.generate.outputs.sha256 }}\`"
+            echo "- Games: ${{ steps.generate.outputs.total_games }}"
+            echo "- Prefixes: ${{ steps.generate.outputs.total_prefixes }}"
+            echo "- URL: ${SUPABASE_URL}/storage/v1/object/public/${ROUTES_BUCKET}/game_routes.json"
+          } >> "$GITHUB_STEP_SUMMARY"
